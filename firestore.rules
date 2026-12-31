@@ -1,0 +1,114 @@
+rules_version = '2';
+// Gawaflow: people see only the workspaces they belong to. Clients and payments are private to each person.
+service cloud.firestore {
+  match /databases/{db}/documents {
+    function signedIn() { return request.auth != null; }
+    function me() { return request.auth.uid; }
+    function myEmail() { return request.auth.token.email.lower(); }
+    function emailIsReal() { return signedIn() && request.auth.token.email_verified == true; }
+    function space(sid) { return get(/databases/$(db)/documents/spaces/$(sid)).data; }
+    function member(sid) { return signedIn() && me() in space(sid).uids; }
+    function owner(sid) { return signedIn() && me() == space(sid).owner; }
+    function changed() { return request.resource.data.diff(resource.data).affectedKeys(); }
+    function changedPeople() { return request.resource.data.people.diff(resource.data.people).affectedKeys(); }
+
+    function goodSpace(s) {
+      return s.keys().hasOnly(['name', 'owner', 'uids', 'people', 'invites', 'created'])
+        && s.name is string && s.name.size() > 0 && s.name.size() <= 60
+        && s.uids is list && s.uids.size() > 0 && s.uids.size() <= 50
+        && s.people is map && s.people.keys().hasOnly(s.uids)
+        && s.invites is list && s.invites.size() <= 50;
+    }
+    // The owner can rename, invite and remove people, but can't add someone who hasn't accepted.
+    function ownerEdit() {
+      return me() == resource.data.owner
+        && request.resource.data.owner == resource.data.owner
+        && resource.data.uids.hasAll(request.resource.data.uids)
+        && request.resource.data.uids.hasAll([resource.data.owner]);
+    }
+    // An invited person can add only themselves.
+    function join() {
+      return emailIsReal() && myEmail() in resource.data.invites
+        && !(me() in resource.data.uids)
+        && changed().hasOnly(['uids', 'people', 'invites'])
+        && request.resource.data.uids == resource.data.uids.concat([me()])
+        && request.resource.data.invites == resource.data.invites.removeAll([myEmail()])
+        && changedPeople().hasOnly([me()]);
+    }
+    function decline() {
+      return emailIsReal() && myEmail() in resource.data.invites
+        && changed().hasOnly(['invites'])
+        && request.resource.data.invites == resource.data.invites.removeAll([myEmail()]);
+    }
+    function leave() {
+      return me() in resource.data.uids && me() != resource.data.owner
+        && changed().hasOnly(['uids', 'people'])
+        && request.resource.data.uids == resource.data.uids.removeAll([me()])
+        && changedPeople().hasOnly([me()]);
+    }
+
+    function goodProject(p) {
+      return p.keys().hasOnly(['name', 'color', 'created', 'by'])
+        && p.name is string && p.name.size() > 0 && p.name.size() <= 80
+        && p.color is string && p.color.size() <= 12;
+    }
+    function goodTask(t) {
+      return t.keys().hasOnly(['title', 'project', 'status', 'who', 'start', 'due', 'pri', 'note', 'subs', 'links', 'created', 'by', 'doneAt'])
+        && t.title is string && t.title.size() > 0 && t.title.size() <= 300
+        && t.project is string && t.project.size() <= 60
+        && t.status in ['To do', 'Doing', 'Waiting', 'Done']
+        && t.who is string && t.who.size() <= 128
+        && t.start is string && t.start.size() <= 10
+        && t.due is string && t.due.size() <= 10
+        && t.pri is int && t.pri >= 0 && t.pri <= 3
+        && t.note is string && t.note.size() <= 5000
+        && t.subs is list && t.subs.size() <= 100
+        && t.links is list && t.links.size() <= 30;
+    }
+    function goodTime(x) {
+      return x.keys().hasOnly(['task', 'project', 'uid', 'mins', 'day', 'at'])
+        && x.uid == me()
+        && x.mins is int && x.mins > 0 && x.mins <= 1440
+        && x.day is string && x.day.size() == 10;
+    }
+
+    match /spaces/{sid} {
+      allow read: if signedIn() && (me() in resource.data.uids || (emailIsReal() && myEmail() in resource.data.invites));
+      allow create: if signedIn() && goodSpace(request.resource.data)
+        && request.resource.data.owner == me() && request.resource.data.uids == [me()];
+      allow update: if signedIn() && goodSpace(request.resource.data) && (ownerEdit() || join() || decline() || leave());
+      allow delete: if signedIn() && me() == resource.data.owner;
+
+      match /projects/{id} {
+        allow read: if member(sid);
+        allow create: if member(sid) && goodProject(request.resource.data) && request.resource.data.by == me();
+        allow update: if member(sid) && goodProject(request.resource.data) && request.resource.data.by == resource.data.by;
+        allow delete: if owner(sid) || (member(sid) && resource.data.by == me());
+      }
+      match /tasks/{id} {
+        allow read, delete: if member(sid);
+        allow create: if member(sid) && goodTask(request.resource.data) && request.resource.data.by == me();
+        allow update: if member(sid) && goodTask(request.resource.data) && request.resource.data.by == resource.data.by;
+      }
+      match /time/{id} {
+        allow read: if member(sid);
+        allow create: if member(sid) && goodTime(request.resource.data);
+        allow delete: if owner(sid) || (member(sid) && resource.data.uid == me());
+      }
+    }
+
+    match /users/{uid}/clients/{id} {
+      allow read, delete: if signedIn() && me() == uid;
+      allow create, update: if signedIn() && me() == uid
+        && request.resource.data.keys().hasOnly(['name', 'contact', 'job', 'project', 'price', 'paid', 'cur', 'due', 'note', 'created'])
+        && request.resource.data.name is string && request.resource.data.name.size() > 0 && request.resource.data.name.size() <= 100
+        && request.resource.data.price is number && request.resource.data.paid is number
+        && request.resource.data.note is string && request.resource.data.note.size() <= 2000;
+    }
+    match /users/{uid}/private/timer {
+      allow read, delete: if signedIn() && me() == uid;
+      allow create, update: if signedIn() && me() == uid && request.resource.data.keys().hasOnly(['sid', 'task', 'at']);
+    }
+    // Everything else is refused.
+  }
+}
